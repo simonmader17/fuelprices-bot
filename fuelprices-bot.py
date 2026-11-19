@@ -1,179 +1,120 @@
-import requests
-import json
 import os
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 
-import telegram
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from telegram.error import TelegramError
+import requests
 
-TOKEN = os.getenv("TOKEN")
-api = "http://fuelprices-api:30011"
+API = "http://fuelprices-api:30011"
+NTFY_URL = os.getenv("NTFY_URL", "https://ntfy.sh").rstrip("/")
+NTFY_TOPIC = os.getenv("NTFY_TOPIC")
+NTFY_TOKEN = os.getenv("NTFY_TOKEN")
 
-# Commands
-async def latest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print("Processing /latest...")
-    avanti = json.loads(requests.get(api + "/latestAvanti").text)
-    jet = json.loads(requests.get(api + "/latestJet").text)
-    jet_langenrohr = json.loads(requests.get(api + "/latestJetLangenrohr").text)
-    bp = json.loads(requests.get(api + "/latestBp").text)
-    text = f"""Avanti St. Pölten ({datetime.fromisoformat(avanti['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}): {avanti['avanti']} €
-Jet St. Pölten ({datetime.fromisoformat(jet['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}): {jet['jet']} €
-Jet Langenrohr ({datetime.fromisoformat(jet_langenrohr['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}): {jet_langenrohr['jetLangenrohr']} €
-BP Böheimkirchen ({datetime.fromisoformat(bp['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}): {bp['bp']} €"""
-    await update.message.reply_text(text)
+# Keys must match the API's JSON field names; /latest<Key> is derived from them.
+GAS_STATIONS = {
+    "jet": "Jet St. Pölten",
+    "avanti": "Avanti St. Pölten",
+    "jetLangenrohr": "Jet Langenrohr",
+    "bp": "BP Böheimkirchen",
+}
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print("Processing /help...")
-    await update.message.reply_text(text="""*Commands*
-/start \- Start receiving updates on new price lows
-/stop \- Stop receiving updates on new price lows
-/latest \- Show the latest fuel prices
-/help \- Show command list""", parse_mode=telegram.constants.ParseMode.MARKDOWN_V2)
+KINDS = {
+    "low": {
+        "endpoint": "lowestSinceDays",
+        "is_new": lambda price, ref: price <= ref,
+        "title": {True: "Neues Monatstief", False: "Neues Wochentief"},
+        "tag": "green_square",
+    },
+    "high": {
+        "endpoint": "highestSinceDays",
+        "is_new": lambda price, ref: price >= ref,
+        "title": {True: "Neues Monatshoch", False: "Neues Wochenhoch"},
+        "tag": "red_square",
+    },
+}
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print("Processing /start...")
-    chat_id = update.effective_chat.id
-    chat_ids = json.loads(requests.get(api + "/chatIDs").text)
-    if chat_id in chat_ids:
-        await update.message.reply_text("You are already receiving updates on new price lows and highs!")
-    else:
-        requests.post(api + "/chatIDs", json={"chatId": chat_id})
-        await update.message.reply_text("You are now receiving updates on new price lows and highs.")
 
-async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print("Processing /stop...")
-    chat_id = update.effective_chat.id
-    chat_ids = json.loads(requests.get(api + "/chatIDs").text)
-    if chat_id in chat_ids:
-        requests.delete(api + "/chatIDs", json={"chatId": chat_id})
-        await update.message.reply_text("You are no longer receiving updates on new price lows and highs! Start again with /start")
-    else:
-        await update.message.reply_text("You haven't executed /start yet.")
+def get(path):
+    response = requests.get(API + path, timeout=30)
+    response.raise_for_status()
+    return response.json()
 
-# Messages
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print(f"Received message: {update.message.text}")
-    await update.message.reply_text("Enter a command. /help for more information.")
 
-# Hourly checks
-async def check_new_low(context: ContextTypes.DEFAULT_TYPE):
-    print("Checking for new lows...")
+def format_line(label, entry, station):
+    timestamp = datetime.fromisoformat(entry["timestamp"]).astimezone().strftime("%d.%m.%y, %H:%M")
+    price = str(entry[station]).replace(".", ",")
+    return f"{label} ({timestamp}): {price} €"
 
-    lowest_week = json.loads(requests.get(api + "/lowestSinceDays?days=7").text)
-    lowest_month = json.loads(requests.get(api + "/lowestSinceDays?days=30").text)
 
-    gas_stations = {"jet": "Jet St. Pölten", "avanti": "Avanti St. Pölten", "jetLangenrohr": "Jet Langenrohr", "bp": "BP Böheimkirchen"}
+def notify(title, body, monthly, tag):
+    headers = {
+        "Title": title.encode("utf-8"),
+        "Tags": tag,
+        "Priority": "high" if monthly else "default",
+    }
+    if NTFY_TOKEN:
+        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+    try:
+        response = requests.post(f"{NTFY_URL}/{NTFY_TOPIC}", data=body.encode("utf-8"), headers=headers, timeout=30)
+        response.raise_for_status()
+    except requests.RequestException as e:
+        print(f"Could not send notification: {e}")
 
-    text = []
+
+def check(kind):
+    config = KINDS[kind]
+    print(f"Checking for new {kind}s...")
+
+    reference_week = get(f"/{config['endpoint']}?days=7")
+    reference_month = get(f"/{config['endpoint']}?days=30")
+
+    lines = []
     monthly = False
-    for station, label in gas_stations.items():
-        station_latest = json.loads(requests.get(api + f"/latest{station[0].upper() + station[1:]}").text)
-        station_before_latest = json.loads(requests.get(api + f"/latest{station[0].upper() + station[1:]}?i=1").text)
-        if station_latest[station] == station_before_latest[station]:
-            continue;
-        elif station_latest[station] <= lowest_month[station]:
-            # New monthly low
+    for station, label in GAS_STATIONS.items():
+        endpoint = f"/latest{station[0].upper() + station[1:]}"
+        latest = get(endpoint)
+        before_latest = get(endpoint + "?i=1")
+        price = latest[station]
+        if price is None or price == before_latest[station]:
+            continue
+        if config["is_new"](price, reference_month[station]):
             monthly = True
-            text.append(f"""*New monthly low for {label}*
-{label} \({datetime.fromisoformat(station_latest['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}\): {str(station_latest[station]).replace(".", ",")} €""")
-        elif station_latest[station] <= lowest_week[station]:
-            # New weekly low
-            text.append(f"""*New weekly low for {label}*
-{label} \({datetime.fromisoformat(station_latest['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}\): {str(station_latest[station]).replace(".", ",")} €""")
+            lines.append(f"{config['title'][True]}: {format_line(label, latest, station)}")
+        elif config["is_new"](price, reference_week[station]):
+            lines.append(f"{config['title'][False]}: {format_line(label, latest, station)}")
 
-    if len(text) == 0:
-        print("No new lows!")
-        # latest = json.loads(requests.get(api + "/latest").text)
-        # logging.error(latest)
+    if not lines:
+        print(f"No new {kind}s!")
+        return
 
-    if len(text) > 0:
-        message_text = "\n".join(text)
-        message_text = message_text.replace(".", "\.")
-        if monthly:
-            message_text = f"🟩🟩🟩\n{message_text}\n🟩🟩🟩"
-        else:
-            message_text = f"🟩\n{message_text}\n🟩"
-        # logging.info(message_text)
-        print(message_text)
-        chat_ids = json.loads(requests.get(api + "/chatIDs").text)
-        for chat_id in chat_ids:
-            print(f"Sending notification to {chat_id}...")
-            try:
-                await context.bot.send_message(chat_id=chat_id, text=message_text, parse_mode=telegram.constants.ParseMode.MARKDOWN_V2)
-            except TelegramError as e:
-                print(f"Could not send notification to {chat_id}: " + str(e))
+    body = "\n".join(lines)
+    print(body)
+    notify(config["title"][monthly], body, monthly, config["tag"])
 
-async def check_new_high(context: ContextTypes.DEFAULT_TYPE):
-    print("Checking for new highs...")
 
-    highest_week = json.loads(requests.get(api + "/highestSinceDays?days=7").text)
-    highest_month = json.loads(requests.get(api + "/highestSinceDays?days=30").text)
+def run_checks():
+    for kind in KINDS:
+        try:
+            check(kind)
+        except Exception as e:
+            print(f"Check for new {kind}s failed: {e}")
 
-    gas_stations = {"jet": "Jet St. Pölten", "avanti": "Avanti St. Pölten", "jetLangenrohr": "Jet Langenrohr", "bp": "BP Böheimkirchen"}
 
-    text = []
-    monthly = False
-    for station, label in gas_stations.items():
-        station_latest = json.loads(requests.get(api + f"/latest{station[0].upper() + station[1:]}").text)
-        station_before_latest = json.loads(requests.get(api + f"/latest{station[0].upper() + station[1:]}?i=1").text)
-        if station_latest[station] == station_before_latest[station]:
-            continue;
-        elif station_latest[station] >= highest_month[station]:
-            # New monthly high
-            monthly = True
-            text.append(f"""*New monthly high for {label}*
-{label} \({datetime.fromisoformat(station_latest['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}\): {str(station_latest[station]).replace(".", ",")} €""")
-        elif station_latest[station] >= highest_week[station]:
-            # New weekly high
-            text.append(f"""*New weekly high for {label}*
-{label} \({datetime.fromisoformat(station_latest['timestamp']).astimezone().strftime('%d.%m.%y, %H:%M')}\): {str(station_latest[station]).replace(".", ",")} €""")
-
-    if len(text) == 0:
-        print("No new highs!")
-        # latest = json.loads(requests.get(api + "/latest").text)
-        # logging.error(latest)
-
-    if len(text) > 0:
-        message_text = "\n".join(text)
-        message_text = message_text.replace(".", "\.")
-        if monthly:
-            message_text = f"🟥🟥🟥\n{message_text}\n🟥🟥🟥"
-        else:
-            message_text = f"🟥\n{message_text}\n🟥"
-        # logging.info(message_text)
-        print(message_text)
-        chat_ids = json.loads(requests.get(api + "/chatIDs").text)
-        for chat_id in chat_ids:
-            print(f"Sending notification to {chat_id}...")
-            try:
-                await context.bot.send_message(chat_id=chat_id, text=message_text, parse_mode=telegram.constants.ParseMode.MARKDOWN_V2)
-            except TelegramError as e:
-                print(f"Could not send notification to {chat_id}: " + str(e))
-
-# main
-if __name__ == "__main__":
-    print("Starting bot...")
-    app = Application.builder().token(TOKEN).build()
-
-    # Commands
-    app.add_handler(CommandHandler("latest", latest_command))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("stop", stop_command))
-
-    # Messages
-    app.add_handler(MessageHandler(filters.TEXT, handle_message))
-
-    # Hourly checks
+def seconds_until_next_hour():
     now = datetime.now(timezone.utc)
-    if now.minute > 0 or now.second > 0 or now.microsecond > 0:
-        next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-    else:
-        next_hour = now
-    app.job_queue.run_repeating(check_new_low, interval=timedelta(hours=1), first=next_hour)
-    app.job_queue.run_repeating(check_new_high, interval=timedelta(hours=1), first=next_hour)
+    next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    return (next_hour - now).total_seconds()
 
-    print("Polling...")
-    app.run_polling()
+
+if __name__ == "__main__":
+    if not NTFY_TOPIC:
+        sys.exit("NTFY_TOPIC is not set")
+
+    if "--once" in sys.argv or os.getenv("RUN_ONCE") == "1":
+        run_checks()
+        sys.exit(0)
+
+    print(f"Starting notifier, publishing to {NTFY_URL}/{NTFY_TOPIC}...")
+    while True:
+        time.sleep(seconds_until_next_hour())
+        run_checks()

@@ -1,10 +1,27 @@
-# Fuelprices Telegram Bot
+# Fuelprices ntfy Notifier
 
-This is the Telegram Bot in [my Fuelprices application stack](https://github.com/simonmader17/fuelprices-svelte?tab=readme-ov-file#description).
+This is the notifier in [my Fuelprices application stack](https://github.com/simonmader17/fuelprices-svelte?tab=readme-ov-file#description).
+
+Every full hour it checks the [API](https://github.com/simonmader17/fuelprices-api) and sends a push notification via [ntfy](https://ntfy.sh) when a gas station's price reaches a new weekly or monthly low or high. Monthly records are sent with high priority.
+
+To receive the notifications, install the ntfy app (Android/iOS/web) and subscribe to the topic configured in `NTFY_TOPIC`, or use the "Preisalarme abonnieren" button on the [web UI](https://github.com/simonmader17/fuelprices-svelte). The full stack below runs its own ntfy server where anyone can subscribe but only the notifier can publish. If you use the public `ntfy.sh` instead, anyone who knows the topic name can read and publish to it, so pick a long, hard-to-guess name.
+
+## Configuration
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `NTFY_TOPIC` | yes | – | ntfy topic to publish to |
+| `NTFY_URL` | no | `https://ntfy.sh` | ntfy server URL; `http://ntfy` (internal Docker network) in the full stack |
+| `NTFY_TOKEN` | no | – | Access token with write access to the topic (required with the stack's own ntfy server) |
+| `RUN_ONCE` | no | – | Set to `1` to run the checks once and exit (for testing; `--once` works too) |
+
+The API must be reachable as `http://fuelprices-api:30011`, i.e. the container has to run in the same Docker network as the `fuelprices-api` container.
 
 ## Docker
 
 ### `docker-compose.yml`
+
+Standalone, publishing to the public ntfy.sh:
 
 ```yaml
 name: fuelprices-bot
@@ -14,36 +31,138 @@ services:
     container_name: fuelprices-bot
     restart: always
     environment:
-      - TOKEN="<telegram-bot-token>"
+      NTFY_URL: https://ntfy.sh
+      NTFY_TOPIC: <your-secret-topic>
 ```
 
 ### Fuelprices Application Stack
 
-This is my complete Fuelprices application stack, consisting of [Web UI](https://github.com/simonmader17/fuelprices-svelte) + [API](https://github.com/simonmader17/fuelprices-api) + [Telegram Bot](https://github.com/simonmader17/fuelprices-bot):
+This is my complete Fuelprices application stack, consisting of [Collector](https://github.com/simonmader17/fuelprices-collector) + [API](https://github.com/simonmader17/fuelprices-api) + [Web UI](https://github.com/simonmader17/fuelprices-svelte) + [ntfy Notifier](https://github.com/simonmader17/fuelprices-bot) + a bundled Postgres and a self-hosted [ntfy](https://ntfy.sh) server. The same file is `compose.yaml` in [fuelprices-dev](https://github.com/simonmader17/fuelprices-dev).
+
+`compose.yaml`:
 
 ```yaml
 name: fuelprices
 services:
-  fuelprices-svelte:
-    image: simonmader17/fuelprices-svelte:latest
-    container_name: fuelprices-svelte
+  db:
+    image: postgres:15
+    container_name: fuelprices-postgres
     restart: always
-    ports:
-      - 30012:30012
+    environment:
+      POSTGRES_DB: fuelprices
+      POSTGRES_USER: ${DATABASE_USERNAME}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - fuelprices-postgres-data:/var/lib/postgresql/data
+
+  fuelprices-collector:
+    image: simonmader17/fuelprices-collector:latest
+    container_name: fuelprices-collector
+    restart: always
+    environment:
+      TZ: Europe/Vienna
+      DATABASE_URL: db:5432
+      DATABASE_USERNAME: ${DATABASE_USERNAME}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+    depends_on:
+      - db
+
+  # container_name must stay "fuelprices-api": the web UI and notifier call http://fuelprices-api:30011
   fuelprices-api:
     image: simonmader17/fuelprices-api:latest
     container_name: fuelprices-api
     restart: always
     environment:
-      - DATABASE_URL="<postgres-db-address:port>"
-      - DATABASE_USERNAME="<postgres-username>"
-      - DATABASE_PASSWORD="<postgres-password>"
+      DATABASE_URL: db:5432
+      DATABASE_USERNAME: ${DATABASE_USERNAME}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
     ports:
       - 30011:30011
+    depends_on:
+      - db
+
+  fuelprices-svelte:
+    image: simonmader17/fuelprices-svelte:latest
+    container_name: fuelprices-svelte
+    restart: always
+    environment:
+      # Used by the "Preisalarme abonnieren" button; it is hidden if either is empty
+      PUBLIC_NTFY_URL: ${NTFY_PUBLIC_URL}
+      PUBLIC_NTFY_TOPIC: ${NTFY_TOPIC}
+    ports:
+      - 30012:30012
+    depends_on:
+      - fuelprices-api
+
   fuelprices-bot:
     image: simonmader17/fuelprices-bot:latest
     container_name: fuelprices-bot
     restart: always
     environment:
-      - TOKEN="<telegram-bot-token>"
+      NTFY_URL: http://ntfy
+      NTFY_TOPIC: ${NTFY_TOPIC}
+      NTFY_TOKEN: ${NTFY_TOKEN}
+    depends_on:
+      - fuelprices-api
+      - ntfy
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.11.0
+    container_name: fuelprices-ntfy
+    restart: always
+    command: serve
+    environment:
+      TZ: Europe/Vienna
+      NTFY_BASE_URL: ${NTFY_PUBLIC_URL}
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      NTFY_AUTH_FILE: /var/lib/ntfy/auth.db
+      # Anyone may subscribe, only users/tokens with write access may publish
+      NTFY_AUTH_DEFAULT_ACCESS: read-only
+      NTFY_BEHIND_PROXY: "true"
+    volumes:
+      - fuelprices-ntfy-data:/var/lib/ntfy
+    ports:
+      - 30013:80
+
+volumes:
+  fuelprices-postgres-data:
+  fuelprices-ntfy-data:
 ```
+
+`.env` next to it:
+
+```sh
+# Postgres credentials, shared by db, collector and API
+DATABASE_USERNAME=fuelprices
+DATABASE_PASSWORD=change-me
+
+# Public URL of the ntfy server (what browsers and phones use, e.g. behind a reverse proxy to port 30013)
+NTFY_PUBLIC_URL=https://ntfy.example.com
+# Topic the notifier publishes to and the web UI's subscribe button links to
+NTFY_TOPIC=fuelprices
+# Access token with write access to NTFY_TOPIC; create it after the first start (see fuelprices-bot/README.md)
+NTFY_TOKEN=
+```
+
+Then create the notifier's token as described in [ntfy token setup](#ntfy-token-setup).
+
+### ntfy token setup
+
+The stack's ntfy server allows everyone to read but nobody to publish by default (`NTFY_AUTH_DEFAULT_ACCESS=read-only`). After the first `docker compose up -d`, create a user with write access to the topic and a token for the notifier:
+
+```sh
+docker compose exec ntfy ntfy user add fuelprices                  # prompts for a password
+docker compose exec ntfy ntfy access fuelprices <NTFY_TOPIC> rw
+docker compose exec ntfy ntfy token add fuelprices                 # prints tk_...
+```
+
+Put the `tk_...` value into `.env` as `NTFY_TOKEN` and recreate the notifier:
+
+```sh
+docker compose up -d fuelprices-bot
+```
+
+Until then the notifier logs `Could not send notification: 403 ...` but keeps running.
+
+`NTFY_PUBLIC_URL` must be the address that browsers and phones use to reach the ntfy server, typically a reverse proxy (with HTTPS) in front of port 30013. It is used as ntfy's `base-url` and for the web UI's subscribe button.
