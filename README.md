@@ -10,12 +10,11 @@ To receive the notifications, install the ntfy app (Android/iOS/web) and subscri
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
+| `API_URL` | yes | – | URL of the [API](https://github.com/simonmader17/fuelprices-api); `http://fuelprices-api:30011` in the full stack |
+| `NTFY_URL` | yes | – | ntfy server URL, e.g. `https://ntfy.sh`; `http://ntfy` (internal Docker network) in the full stack |
 | `NTFY_TOPIC` | yes | – | ntfy topic to publish to |
-| `NTFY_URL` | no | `https://ntfy.sh` | ntfy server URL; `http://ntfy` (internal Docker network) in the full stack |
 | `NTFY_TOKEN` | no | – | Access token with write access to the topic (required with the stack's own ntfy server) |
 | `RUN_ONCE` | no | – | Set to `1` to run the checks once and exit (for testing; `--once` works too) |
-
-The API must be reachable as `http://fuelprices-api:30011`, i.e. the container has to run in the same Docker network as the `fuelprices-api` container.
 
 ## Docker
 
@@ -33,6 +32,7 @@ services:
     user: ${PUID}:${PGID}
     restart: always
     environment:
+      API_URL: http://<api-host>:30011
       NTFY_URL: https://ntfy.sh
       NTFY_TOPIC: <your-secret-topic>
 ```
@@ -77,7 +77,7 @@ services:
     networks:
       - internal
 
-  # container_name must stay "fuelprices-api": the web UI and notifier call http://fuelprices-api:30011
+  # The web UI and notifier reach the API via API_URL (http://fuelprices-api:30011)
   fuelprices-api:
     image: simonmader17/fuelprices-api:latest
     container_name: fuelprices-api
@@ -102,6 +102,7 @@ services:
     depends_on:
       - fuelprices-api
     environment:
+      API_URL: http://fuelprices-api:30011
       # Used by the "Preisalarme abonnieren" button; it is hidden if either is empty
       PUBLIC_NTFY_URL: ${NTFY_PUBLIC_URL}
       PUBLIC_NTFY_TOPIC: ${NTFY_TOPIC}
@@ -119,6 +120,7 @@ services:
       - fuelprices-api
       - ntfy
     environment:
+      API_URL: http://fuelprices-api:30011
       NTFY_URL: http://ntfy
       NTFY_TOPIC: ${NTFY_TOPIC}
       NTFY_TOKEN: ${NTFY_TOKEN}

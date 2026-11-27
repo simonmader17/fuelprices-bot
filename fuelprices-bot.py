@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-API = "http://fuelprices-api:30011"
-NTFY_URL = os.getenv("NTFY_URL", "https://ntfy.sh").rstrip("/")
+API = os.getenv("API_URL", "").rstrip("/")
+NTFY_URL = os.getenv("NTFY_URL", "").rstrip("/")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC")
 NTFY_TOKEN = os.getenv("NTFY_TOKEN")
 
@@ -107,6 +107,10 @@ def seconds_until_next_hour():
 
 
 if __name__ == "__main__":
+    if not API:
+        sys.exit("API_URL is not set")
+    if not NTFY_URL:
+        sys.exit("NTFY_URL is not set")
     if not NTFY_TOPIC:
         sys.exit("NTFY_TOPIC is not set")
 
