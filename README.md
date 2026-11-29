@@ -2,7 +2,7 @@
 
 This is the notifier in [my Fuelprices application stack](https://github.com/simonmader17/fuelprices-svelte?tab=readme-ov-file#description).
 
-Every full hour it checks the [API](https://github.com/simonmader17/fuelprices-api) and sends a push notification via [ntfy](https://ntfy.sh) when a gas station's price reaches a new weekly or monthly low or high. Monthly records are sent with high priority.
+Right after each collection (at :01 and :31) it checks the [API](https://github.com/simonmader17/fuelprices-api) and sends a push notification via [ntfy](https://ntfy.sh) when a gas station's price changed and beats its previous weekly or monthly low or high. The message shows the new price, the change in cent and the previous record; a price that only matches the previous record is not reported again. Monthly records are sent with high priority.
 
 To receive the notifications, install the ntfy app (Android/iOS/web) and subscribe to the topic configured in `NTFY_TOPIC`, or use the "Preisalarme abonnieren" button on the [web UI](https://github.com/simonmader17/fuelprices-svelte). The full stack below runs its own ntfy server where anyone can subscribe but only the notifier can publish. If you use the public `ntfy.sh` instead, anyone who knows the topic name can read and publish to it, so pick a long, hard-to-guess name.
 
@@ -14,7 +14,8 @@ To receive the notifications, install the ntfy app (Android/iOS/web) and subscri
 | `NTFY_URL` | yes | – | ntfy server URL, e.g. `https://ntfy.sh`; `http://ntfy` (internal Docker network) in the full stack |
 | `NTFY_TOPIC` | yes | – | ntfy topic to publish to |
 | `NTFY_TOKEN` | no | – | Access token with write access to the topic (required with the stack's own ntfy server) |
-| `RUN_ONCE` | no | – | Set to `1` to run the checks once and exit (for testing; `--once` works too) |
+| `WEB_URL` | no | – | URL of the [web UI](https://github.com/simonmader17/fuelprices-svelte), opened when a notification is tapped |
+| `RUN_ONCE` | no | – | Set to `1` to check each station's latest price against the one before it once and exit (for testing; `--once` works too) |
 
 ## Docker
 
@@ -128,6 +129,8 @@ services:
       NTFY_URL: http://ntfy
       NTFY_TOPIC: ${NTFY_TOPIC}
       NTFY_TOKEN: ${NTFY_TOKEN}
+      # Opened when a notification is tapped
+      WEB_URL: ${WEB_URL}
     networks:
       - internal
 
@@ -173,6 +176,8 @@ NTFY_PUBLIC_URL=https://ntfy.example.com
 NTFY_TOPIC=fuelprices
 # Access token with write access to NTFY_TOPIC; create it after the first start (see fuelprices-bot/README.md)
 NTFY_TOKEN=
+# Public URL of the web UI, opened when a notification is tapped (optional)
+WEB_URL=https://fuelprices.example.com
 ```
 
 Create the data folders before the first start, owned by the user the containers run as (otherwise Docker creates them owned by root and Postgres/ntfy can't write to them):
